@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+set -e
+set -o pipefail
+set -u
+
+main() {
+  if [[ -n "${BUILDKITE_PLUGIN_AWS_ASSUME_ROLE_ROLE_ARN:-}" && -n "${BUILDKITE_PLUGIN_AWS_ASSUME_ROLE_ROLE:-}" ]]; then
+    echo >&2 "Both 'role-arn' and 'role' are set. Use one or the other, not both."
+    exit 1
+  fi
+
+  local role="${AWS_ASSUME_ROLE_ARN:-${BUILDKITE_PLUGIN_AWS_ASSUME_ROLE_ROLE_ARN:-${BUILDKITE_PLUGIN_AWS_ASSUME_ROLE_ROLE:-}}}"
+  local build="${BUILDKITE_BUILD_NUMBER:-}"
+  local duration="${BUILDKITE_PLUGIN_AWS_ASSUME_ROLE_DURATION:-3600}"
+  local region="${BUILDKITE_PLUGIN_AWS_ASSUME_ROLE_REGION:-""}"
+  local prefix="${BUILDKITE_PLUGIN_AWS_ASSUME_ROLE_CREDENTIAL_NAME_PREFIX:-}"
+
+  if [[ -n "$prefix" ]] && ! [[ "$prefix" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    echo >&2 "Invalid credential-name-prefix: must contain only letters, digits, and underscores"
+    exit 1
+  fi
+
+  if [[ -z "$role" ]]; then
+    echo >&2 "Missing role ARN: set 'role-arn' (or 'role') in plugin config, or AWS_ASSUME_ROLE_ARN in environment"
+    exit 1
+  fi
+
+  if ! [[ "$role" =~ ^arn: ]]; then
+    echo >&2 "Invalid role ARN: must start with 'arn:' (got: $role)"
+    exit 1
+  fi
+
+  if [[ -z "$build" ]]; then
+    echo >&2 "Missing BUILDKITE_BUILD_NUMBER"
+    exit 1
+  fi
+
+  if ! [[ "$duration" =~ ^[0-9]+$ ]] || [[ "$duration" -le 0 ]]; then
+    echo >&2 "Invalid duration: must be a positive integer (got: $duration)"
+    exit 1
+  fi
+
+  local session_name
+  session_name="$(sanitize_session_name "aws-assume-role-buildkite-plugin-${build}")"
+
+  echo "~~~ Assuming IAM role $role ..."
+  local credentials
+  credentials="$(assume_role_credentials "$role" "$session_name" "$duration")"
+
+  local access_key_id secret_access_key session_token
+  access_key_id=$(jq -r '.AccessKeyId' <<< "$credentials")
+  secret_access_key=$(jq -r '.SecretAccessKey' <<< "$credentials")
+  session_token=$(jq -r '.SessionToken' <<< "$credentials")
+
+  if [[ -n "${prefix}" ]]; then
+    export "${prefix}AWS_ACCESS_KEY_ID=${access_key_id}"
+    export "${prefix}AWS_SECRET_ACCESS_KEY=${secret_access_key}"
+    export "${prefix}AWS_SESSION_TOKEN=${session_token}"
+  else
+    export "AWS_ACCESS_KEY_ID=${access_key_id}"
+    export "AWS_SECRET_ACCESS_KEY=${secret_access_key}"
+    export "AWS_SESSION_TOKEN=${session_token}"
+  fi
+
+  local masked_key_id="${access_key_id:0:4}$(printf '%*s' $(( ${#access_key_id} - 4 )) '' | tr ' ' '*')"
+
+  echo "Exported session credentials:"
+  echo "  ${prefix}AWS_ACCESS_KEY_ID=${masked_key_id}"
+  echo "  ${prefix}AWS_SECRET_ACCESS_KEY=(${#secret_access_key} chars)"
+  echo "  ${prefix}AWS_SESSION_TOKEN=(${#session_token} chars)"
+
+  if [[ -n "$region" ]]; then
+    export AWS_REGION="$region"
+    export AWS_DEFAULT_REGION="$region"
+    echo "  AWS_REGION=$AWS_REGION"
+    echo "  AWS_DEFAULT_REGION=$AWS_DEFAULT_REGION"
+  fi
+}
+
+# Sanitize a session name to comply with AWS rules:
+# allowed chars: [\w+=,.@-], max 64 characters
+sanitize_session_name() {
+  local name="$1"
+  name="$(echo "$name" | tr -cd 'A-Za-z0-9_+=,.@-')"
+  echo "${name:0:64}"
+}
+
+# Assume the IAM role $1, with session name $2, for duration $3.
+# output: the Credentials portion of the AWS response JSON;
+#     {
+#         "SecretAccessKey": "foo"
+#         "SessionToken": "bar",
+#         "Expiration": "...",
+#         "AccessKeyId": "baz"
+#     }
+assume_role_credentials() {
+  local role="$1"
+  local session_name="$2"
+  local duration="$3"
+  aws sts assume-role \
+    --output json \
+    --role-arn "$role" \
+    --role-session-name "$session_name" \
+    --duration-seconds "$duration" \
+    --query Credentials
+}
+
+main

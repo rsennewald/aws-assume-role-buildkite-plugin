@@ -3,14 +3,22 @@ description: Assumes an IAM Role before running the build command.
 author: https://github.com/cultureamp
 requirements:
   - aws
+  - jq
 configuration:
   properties:
+    credential-name-prefix:
+      type: string
     duration:
       type: string
     role:
       type: string
+    role-arn:
+      type: string
     region:
       type: string
-  required:
-    - role
+  oneOf:
+    - required:
+        - role
+    - required:
+        - role-arn
   additionalProperties: false
